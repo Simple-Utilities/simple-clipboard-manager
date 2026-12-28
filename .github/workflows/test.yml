@@ -1,0 +1,128 @@
+# Builds and tests the program on a temporary Windows machine at GitHub.
+# Starts only by hand: Actions > Test > Run workflow.
+name: Test
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  test:
+    runs-on: windows-2022 # The closest to Windows 10 that GitHub offers.
+    timeout-minutes: 20
+    env:
+      SETUP: target\release\simple-clipboard-manager-setup.exe
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Prepare the tools
+        run: |
+          New-Item -ItemType Directory results | Out-Null
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Get-Command windres -ErrorAction SilentlyContinue)) {
+            $bin = 'C:\mingw64\bin', 'C:\msys64\mingw64\bin' |
+              Where-Object { Test-Path "$_\windres.exe" } | Select-Object -First 1
+            if (!$bin) { throw 'MinGW-w64 was not found on this machine.' }
+            $bin >> $env:GITHUB_PATH
+          }
+
+      - name: Build
+        run: .\build.cmd
+
+      - name: Automated tests
+        run: cargo test --workspace
+
+      - name: Open the window with Win + V
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -Namespace Test -Name Native -MemberDefinition @'
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+          public static extern IntPtr FindWindowW(string className, string title);
+          [DllImport("user32.dll")]
+          public static extern bool IsWindowVisible(IntPtr window);
+          [DllImport("user32.dll")]
+          public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+          '@
+          function Find-App { [Test.Native]::FindWindowW('SimpleClipboardManagerWindow', [NullString]::Value) }
+          function Wait-Until([scriptblock] $condition, [string] $problem) {
+            foreach ($i in 1..50) {
+              if (& $condition) { return }
+              Start-Sleep -Milliseconds 200
+            }
+            throw $problem
+          }
+          function Save-Screen([string] $path) {
+            $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $image = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+            $graphics = [System.Drawing.Graphics]::FromImage($image)
+            $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $graphics.Dispose()
+            $image.Dispose()
+          }
+
+          $folder = Join-Path $env:RUNNER_TEMP 'clipboard-data'
+          $app = Start-Process target\release\simple-clipboard-manager.exe "--console `"$folder`"" -PassThru
+          try {
+            Wait-Until { (Find-App) -ne [IntPtr]::Zero } 'The app did not start.'
+            Set-Clipboard 'First test text'
+            Start-Sleep -Seconds 1
+            Set-Clipboard 'Second test text'
+            Start-Sleep -Seconds 1
+            $win, $v, $up = 0x5B, 0x56, 2
+            [Test.Native]::keybd_event($win, 0, 0, [UIntPtr]::Zero)
+            [Test.Native]::keybd_event($v, 0, 0, [UIntPtr]::Zero)
+            [Test.Native]::keybd_event($v, 0, $up, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 200
+            [Test.Native]::keybd_event($win, 0, $up, [UIntPtr]::Zero)
+            Wait-Until { [Test.Native]::IsWindowVisible((Find-App)) } 'Win + V did not open the window.'
+            Start-Sleep -Seconds 1
+          } finally {
+            Save-Screen "$PWD\results\window.png"
+            if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }
+
+      - name: Install
+        run: |
+          $setup = Start-Process $env:SETUP '/quiet' -Wait -PassThru
+          if ($setup.ExitCode) { throw "Setup ended with code $($setup.ExitCode)." }
+          Get-Service SimpleClipboardManager* | Format-Table Name, Status, StartType |
+            Out-String | Tee-Object results\services.txt
+          if (!(Get-Service | Where-Object Name -eq 'SimpleClipboardManager')) { throw 'The service is missing.' }
+          $policy = Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\System
+          if ($policy.AllowClipboardHistory -ne 0) { throw 'The Windows clipboard history is still on.' }
+          if (!(Get-ScheduledTask 'Simple Clipboard Manager Helper')) { throw 'The helper task is missing.' }
+
+      - name: Remove
+        run: |
+          $setup = Start-Process $env:SETUP '/uninstall /quiet' -Wait -PassThru
+          if ($setup.ExitCode) { throw "Removal ended with code $($setup.ExitCode)." }
+          Start-Sleep -Seconds 3
+          $left = @(
+            if (Get-Service | Where-Object Name -like 'SimpleClipboardManager*') { 'service' }
+            if (Get-ScheduledTask | Where-Object TaskName -eq 'Simple Clipboard Manager Helper') { 'helper task' }
+            if (Test-Path "$env:ProgramFiles\Simple Clipboard Manager") { 'program folder' }
+            $policy = Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\System -ErrorAction SilentlyContinue
+            if ($null -ne $policy.AllowClipboardHistory) { 'clipboard policy' }
+          )
+          if ($left) { throw "Not removed: $($left -join ', ')." }
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results
+          path: |
+            results
+            ${{ env.SETUP }}
+          retention-days: 7
